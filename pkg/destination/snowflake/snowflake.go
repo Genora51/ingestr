@@ -246,7 +246,7 @@ func (d *SnowflakeDestination) WriteParallel(ctx context.Context, records <-chan
 		stagePrefix = quoteIdentifier(tn.Catalog) + "." + stagePrefix
 	}
 	stageName := fmt.Sprintf(`%s.%%%s`, stagePrefix, quoteIdentifier(tn.Table))
-	loadID := fmt.Sprintf("%d", time.Now().UnixNano())
+	loadID := strconv.FormatInt(nextUniqueNano(), 10)
 
 	writeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -476,6 +476,22 @@ type snowflakeFileUploader struct {
 // WriteParallel per table concurrently, so without a shared figure the size
 // target would apply tables * parallelism times over.
 var bufferedBytes atomic.Int64
+
+var uniqueNano atomic.Int64
+
+func nextUniqueNano() int64 {
+	for {
+		now := time.Now().UnixNano()
+		prev := uniqueNano.Load()
+		next := now
+		if next <= prev {
+			next = prev + 1
+		}
+		if uniqueNano.CompareAndSwap(prev, next) {
+			return next
+		}
+	}
+}
 
 // uploaderBudgetBytes is the buffered total above which uploaders close their
 // files early. It only binds on wide multi-table loads: a single-table write
@@ -776,7 +792,7 @@ func (d *SnowflakeDestination) SwapTable(ctx context.Context, opts destination.S
 	if _, err := d.db.ExecContext(ctx, swapSQL); err != nil {
 		config.Debug("[DEST] SWAP WITH failed (target may not exist yet): %v, falling back to rename", err)
 
-		tempNameCandidate := fmt.Sprintf("%s_OLD_%d", targetTn.Table, time.Now().UnixNano())
+		tempNameCandidate := fmt.Sprintf("%s_OLD_%d", targetTn.Table, nextUniqueNano())
 		tempName := destination.ShortenIdentifier(tempNameCandidate, tempNameCandidate, destination.MaxIdentifierLength("snowflake"))
 		tempFull := quoteSibling(targetTn, tempName)
 		targetFullNew := targetFull
@@ -1555,6 +1571,12 @@ func (t *snowflakeTransaction) Commit(ctx context.Context) error {
 func (t *snowflakeTransaction) Rollback(ctx context.Context) error {
 	return t.tx.Rollback()
 }
+
+// MaxConcurrentFlushes lets the streaming flush loop write, merge, and reset
+// staging for different tables concurrently. Each statement acquires a
+// connection from d.db only for its own execution, and the cap keeps headroom
+// under SetMaxOpenConns(16) and Snowflake's default warehouse concurrency.
+func (d *SnowflakeDestination) MaxConcurrentFlushes() int { return 4 }
 
 func (d *SnowflakeDestination) SupportsReplaceStrategy() bool      { return true }
 func (d *SnowflakeDestination) SupportsAppendStrategy() bool       { return true }

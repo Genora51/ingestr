@@ -221,3 +221,8 @@ var (
 	_ destination.CDCMergeAware         = (*iceberg.Destination)(nil)
 	_ destination.CDCUnchangedColsAware = (*iceberg.Destination)(nil)
 )
+
+var (
+	_ destination.ConcurrentFlusher = (*postgres.PostgresDestination)(nil)
+	_ destination.ConcurrentFlusher = (*snowflake.SnowflakeDestination)(nil)
+)

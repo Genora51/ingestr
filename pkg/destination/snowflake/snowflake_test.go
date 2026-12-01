@@ -3,8 +3,11 @@ package snowflake
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"regexp"
 	"strings"
@@ -29,6 +32,7 @@ import (
 	"github.com/bruin-data/ingestr/pkg/source"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 )
 
 func TestBuildMergeSQL(t *testing.T) {
@@ -1607,4 +1611,404 @@ func TestSplitClusterByColumns(t *testing.T) {
 	found, missing = splitClusterByColumns(cols, nil)
 	assert.Empty(t, found)
 	assert.Empty(t, missing)
+}
+
+func TestSnowflakeImplementsConcurrentFlusher(t *testing.T) {
+	var _ destination.ConcurrentFlusher = (*SnowflakeDestination)(nil)
+	dest := NewSnowflakeDestination()
+	assert.Equal(t, 4, dest.MaxConcurrentFlushes())
+}
+
+func TestNextUniqueNanoIsStrictlyUniqueUnderContention(t *testing.T) {
+	const workers = 16
+	const perWorker = 500
+
+	results := make([][]int64, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		results[i] = make([]int64, perWorker)
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < perWorker; j++ {
+				results[idx][j] = nextUniqueNano()
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	seen := make(map[int64]struct{}, workers*perWorker)
+	for _, slice := range results {
+		for _, v := range slice {
+			require.Positive(t, v)
+			_, dup := seen[v]
+			require.False(t, dup, "duplicate uniqueNano value %d", v)
+			seen[v] = struct{}{}
+		}
+	}
+	assert.Len(t, seen, workers*perWorker)
+}
+
+type concurrentStubDriver struct{}
+
+func (concurrentStubDriver) Open(string) (driver.Conn, error) {
+	return nil, errors.New("use sql.OpenDB with concurrentStubConnector")
+}
+
+type concurrentStubConnector struct {
+	onExec  func(ctx context.Context, query string) error
+	onQuery func(ctx context.Context, query string) (driver.Rows, error)
+}
+
+func (c *concurrentStubConnector) Connect(context.Context) (driver.Conn, error) {
+	return &concurrentStubConn{connector: c}, nil
+}
+
+func (c *concurrentStubConnector) Driver() driver.Driver { return concurrentStubDriver{} }
+
+type concurrentStubConn struct {
+	connector *concurrentStubConnector
+}
+
+func (c *concurrentStubConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("Prepare not implemented")
+}
+
+func (c *concurrentStubConn) Close() error { return nil }
+
+func (c *concurrentStubConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("Begin not implemented")
+}
+
+func (c *concurrentStubConn) ExecContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.connector.onExec != nil {
+		if err := c.connector.onExec(ctx, query); err != nil {
+			return nil, err
+		}
+	}
+	return driver.RowsAffected(0), nil
+}
+
+func (c *concurrentStubConn) QueryContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.connector.onQuery != nil {
+		return c.connector.onQuery(ctx, query)
+	}
+	return &concurrentStubRows{}, nil
+}
+
+type concurrentStubRows struct {
+	cols []string
+	rows [][]driver.Value
+	idx  int
+}
+
+func (r *concurrentStubRows) Columns() []string { return r.cols }
+func (r *concurrentStubRows) Close() error      { return nil }
+func (r *concurrentStubRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.idx])
+	r.idx++
+	return nil
+}
+
+func TestConcurrentMultiTableFlushCycles(t *testing.T) {
+	t.Setenv("INGESTR_SNOWFLAKE_FILE_SIZE_MB", "0")
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+	require.Zero(t, bufferedBytes.Load(), "another test leaked buffered bytes")
+	t.Cleanup(func() { bufferedBytes.Store(0) })
+
+	dest := &SnowflakeDestination{database: "ANALYTICS"}
+	limit := dest.MaxConcurrentFlushes()
+	require.Greater(t, limit, 1)
+
+	const numTables = 8
+	const batchesPerTable = 4
+
+	var activeMerges atomic.Int32
+	var maxActiveMerges atomic.Int32
+	var arrived atomic.Int32
+	mergeRelease := make(chan struct{})
+	var releaseOnce sync.Once
+
+	var mu sync.Mutex
+	putCount := map[string]int{}
+	copyCount := map[string]int{}
+	mergeCount := map[string]int{}
+	truncateCount := map[string]int{}
+	loadIDsByTable := map[string]map[string]struct{}{}
+
+	stageRE := regexp.MustCompile(`@"_BRUIN_STAGING"\.%"(TBL_\d+_STAGING)"/(\d+)`)
+	mergeRE := regexp.MustCompile(`MERGE INTO "RAW"\."(TBL_\d+)"`)
+	truncateRE := regexp.MustCompile(`TRUNCATE TABLE "_BRUIN_STAGING"\."(TBL_\d+_STAGING)"`)
+
+	connector := &concurrentStubConnector{
+		onExec: func(ctx context.Context, query string) error {
+			switch {
+			case strings.HasPrefix(query, "PUT "):
+				m := stageRE.FindStringSubmatch(query)
+				if len(m) != 3 {
+					return fmt.Errorf("unexpected PUT SQL: %s", query)
+				}
+				mu.Lock()
+				putCount[m[1]]++
+				if loadIDsByTable[m[1]] == nil {
+					loadIDsByTable[m[1]] = map[string]struct{}{}
+				}
+				loadIDsByTable[m[1]][m[2]] = struct{}{}
+				mu.Unlock()
+			case strings.HasPrefix(query, "COPY INTO "):
+				m := stageRE.FindStringSubmatch(query)
+				if len(m) != 3 {
+					return fmt.Errorf("unexpected COPY SQL: %s", query)
+				}
+				mu.Lock()
+				copyCount[m[1]]++
+				mu.Unlock()
+			case strings.HasPrefix(query, "MERGE INTO "):
+				m := mergeRE.FindStringSubmatch(query)
+				if len(m) != 2 {
+					return fmt.Errorf("unexpected MERGE SQL: %s", query)
+				}
+				cur := activeMerges.Add(1)
+				defer activeMerges.Add(-1)
+				for {
+					prev := maxActiveMerges.Load()
+					if cur <= prev || maxActiveMerges.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				if int(arrived.Add(1)) >= limit {
+					releaseOnce.Do(func() { close(mergeRelease) })
+				}
+				select {
+				case <-mergeRelease:
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(5 * time.Second):
+					return fmt.Errorf("concurrent merges did not overlap: only %d arrived", arrived.Load())
+				}
+				mu.Lock()
+				mergeCount[m[1]]++
+				mu.Unlock()
+			case strings.HasPrefix(query, "TRUNCATE TABLE "):
+				m := truncateRE.FindStringSubmatch(query)
+				if len(m) != 2 {
+					return fmt.Errorf("unexpected TRUNCATE SQL: %s", query)
+				}
+				mu.Lock()
+				truncateCount[m[1]]++
+				mu.Unlock()
+			}
+			return nil
+		},
+		onQuery: func(_ context.Context, query string) (driver.Rows, error) {
+			if strings.Contains(query, "INFORMATION_SCHEMA.SCHEMATA") {
+				return &concurrentStubRows{
+					cols: []string{"COUNT"},
+					rows: [][]driver.Value{{int64(1)}},
+				}, nil
+			}
+			if strings.HasPrefix(query, "DESCRIBE TABLE ") {
+				return &concurrentStubRows{
+					cols: []string{"name", "type", "null?"},
+					rows: [][]driver.Value{
+						{"ID", "BIGINT", "N"},
+						{"_CDC_LSN", "VARCHAR", "Y"},
+						{"_CDC_DELETED", "BOOLEAN", "Y"},
+						{"_CDC_SYNCED_AT", "TIMESTAMP_TZ", "Y"},
+					},
+				}, nil
+			}
+			return &concurrentStubRows{}, nil
+		},
+	}
+
+	db := sql.OpenDB(connector)
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(16)
+	db.SetMaxIdleConns(8)
+	dest.db = db
+
+	tableSchema := &schema.TableSchema{
+		Columns: []schema.Column{
+			{Name: "id", DataType: schema.TypeInt64},
+			{Name: "_cdc_lsn", DataType: schema.TypeString},
+			{Name: "_cdc_deleted", DataType: schema.TypeBoolean},
+			{Name: "_cdc_synced_at", DataType: schema.TypeTimestampTZ},
+		},
+		PrimaryKeys: []string{"id"},
+	}
+
+	g, gctx := errgroup.WithContext(t.Context())
+	g.SetLimit(limit)
+	for i := 0; i < numTables; i++ {
+		tableIdx := i
+		g.Go(func() error {
+			stagingTable := fmt.Sprintf("_bruin_staging.tbl_%d_staging", tableIdx)
+			targetTable := fmt.Sprintf("raw.tbl_%d", tableIdx)
+
+			if err := dest.PrepareTable(gctx, destination.PrepareOptions{
+				Table:     stagingTable,
+				Schema:    tableSchema,
+				DropFirst: true,
+			}); err != nil {
+				return err
+			}
+
+			records := make(chan source.RecordBatchResult, batchesPerTable)
+			for b := 0; b < batchesPerTable; b++ {
+				records <- source.RecordBatchResult{Batch: newSingleRowRecordBatch(mem)}
+			}
+			close(records)
+
+			if err := dest.WriteParallel(gctx, records, destination.WriteOptions{
+				Table:        stagingTable,
+				Schema:       tableSchema,
+				Parallelism:  4,
+				StagingTable: true,
+			}); err != nil {
+				for r := range records {
+					if r.Batch != nil {
+						r.Batch.Release()
+					}
+				}
+				return err
+			}
+
+			if err := dest.MergeTable(gctx, destination.MergeOptions{
+				StagingTable: stagingTable,
+				TargetTable:  targetTable,
+				PrimaryKeys:  []string{"id"},
+				Columns:      []string{"id", "_cdc_lsn", "_cdc_deleted", "_cdc_synced_at"},
+				Schema:       tableSchema,
+			}); err != nil {
+				return err
+			}
+
+			return dest.TruncateTable(gctx, stagingTable)
+		})
+	}
+	require.NoError(t, g.Wait())
+
+	assert.GreaterOrEqual(t, int(maxActiveMerges.Load()), limit, "expected at least %d concurrent merges", limit)
+	assert.Zero(t, bufferedBytes.Load())
+
+	allLoadIDs := map[string]struct{}{}
+	for i := 0; i < numTables; i++ {
+		stagingKey := fmt.Sprintf("TBL_%d_STAGING", i)
+		targetKey := fmt.Sprintf("TBL_%d", i)
+		assert.Equal(t, batchesPerTable, putCount[stagingKey], "PUT count for %s", stagingKey)
+		assert.GreaterOrEqual(t, copyCount[stagingKey], 1, "COPY count for %s", stagingKey)
+		assert.Equal(t, 1, mergeCount[targetKey], "MERGE count for %s", targetKey)
+		assert.Equal(t, 1, truncateCount[stagingKey], "TRUNCATE count for %s", stagingKey)
+		require.Len(t, loadIDsByTable[stagingKey], 1, "expected one loadID for %s", stagingKey)
+		for id := range loadIDsByTable[stagingKey] {
+			_, dup := allLoadIDs[id]
+			assert.False(t, dup, "duplicate loadID %s across concurrent table flushes", id)
+			allLoadIDs[id] = struct{}{}
+		}
+	}
+}
+
+func TestConcurrentMultiTableFlushCancellationAndErrorHandling(t *testing.T) {
+	t.Setenv("INGESTR_SNOWFLAKE_FILE_SIZE_MB", "0")
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+	require.Zero(t, bufferedBytes.Load(), "another test leaked buffered bytes")
+	t.Cleanup(func() { bufferedBytes.Store(0) })
+
+	mergeErr := errors.New("snowflake warehouse error")
+	var arrived atomic.Int32
+	ready := make(chan struct{})
+	var readyOnce sync.Once
+
+	connector := &concurrentStubConnector{
+		onExec: func(ctx context.Context, query string) error {
+			if strings.HasPrefix(query, "MERGE INTO ") {
+				if arrived.Add(1) >= 2 {
+					readyOnce.Do(func() { close(ready) })
+				}
+				select {
+				case <-ready:
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(5 * time.Second):
+					return errors.New("timed out waiting for concurrent merge")
+				}
+				if strings.Contains(query, `"TBL_0"`) {
+					return mergeErr
+				}
+				// Simulate a slower sibling merge so cancellation interrupts it.
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(2 * time.Second):
+					return nil
+				}
+			}
+			return nil
+		},
+		onQuery: func(_ context.Context, query string) (driver.Rows, error) {
+			if strings.HasPrefix(query, "DESCRIBE TABLE ") {
+				return &concurrentStubRows{
+					cols: []string{"name", "type", "null?"},
+					rows: [][]driver.Value{{"ID", "BIGINT", "N"}},
+				}, nil
+			}
+			return &concurrentStubRows{}, nil
+		},
+	}
+
+	db := sql.OpenDB(connector)
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(16)
+	dest := &SnowflakeDestination{db: db, database: "ANALYTICS"}
+
+	g, gctx := errgroup.WithContext(t.Context())
+	g.SetLimit(dest.MaxConcurrentFlushes())
+	for i := 0; i < 6; i++ {
+		tableIdx := i
+		g.Go(func() error {
+			stagingTable := fmt.Sprintf("_bruin_staging.tbl_%d_staging", tableIdx)
+			targetTable := fmt.Sprintf("raw.tbl_%d", tableIdx)
+
+			records := make(chan source.RecordBatchResult, 2)
+			records <- source.RecordBatchResult{Batch: newSingleRowRecordBatch(mem)}
+			records <- source.RecordBatchResult{Batch: newSingleRowRecordBatch(mem)}
+			close(records)
+
+			if err := dest.WriteParallel(gctx, records, destination.WriteOptions{
+				Table:        stagingTable,
+				Parallelism:  2,
+				StagingTable: true,
+			}); err != nil {
+				for r := range records {
+					if r.Batch != nil {
+						r.Batch.Release()
+					}
+				}
+				return err
+			}
+
+			return dest.MergeTable(gctx, destination.MergeOptions{
+				StagingTable: stagingTable,
+				TargetTable:  targetTable,
+				PrimaryKeys:  []string{"id"},
+				Columns:      []string{"id"},
+			})
+		})
+	}
+
+	err := g.Wait()
+	require.ErrorIs(t, err, mergeErr)
+	assert.Zero(t, bufferedBytes.Load())
 }

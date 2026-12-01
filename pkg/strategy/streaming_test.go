@@ -16,6 +16,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/bruin-data/ingestr/internal/config"
 	"github.com/bruin-data/ingestr/pkg/destination"
+	"github.com/bruin-data/ingestr/pkg/destination/snowflake"
 	"github.com/bruin-data/ingestr/pkg/naming"
 	"github.com/bruin-data/ingestr/pkg/schema"
 	"github.com/bruin-data/ingestr/pkg/source"
@@ -1397,6 +1398,11 @@ func TestStreaming_ParallelFlushFailureSkipsCommit(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "merge exploded")
 	assert.Empty(t, committer.committed(), "failed flush must not confirm the source position")
+}
+
+func TestStreaming_SnowflakeFlushConcurrency(t *testing.T) {
+	loop := &flushLoop{dest: snowflake.NewSnowflakeDestination()}
+	assert.Equal(t, 4, loop.flushConcurrency())
 }
 
 func TestStreaming_CleanupDropsStagingTables(t *testing.T) {
