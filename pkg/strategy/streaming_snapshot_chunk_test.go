@@ -744,3 +744,106 @@ func TestBatchCatchUpTruncateFlushesStagedWALBeforeTruncating(t *testing.T) {
 	require.Equal(t, []string{"write:[1]", "merge", "truncate:raw.items", "write:[2]", "merge"}, events)
 	require.Len(t, committer.committed(), 1)
 }
+
+func TestBatchCatchUpCancelWithNilReturningWriterReturnsCanceled(t *testing.T) {
+	loop, dest, _, committer := snapshotChunkTestLoop(t)
+	defer loop.abortStagedWAL()
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	t.Cleanup(func() { mem.AssertSize(t, 0) })
+
+	firstRead := make(chan struct{})
+	dest.write = func(_ context.Context, records <-chan source.RecordBatchResult, _ destination.WriteOptions) error {
+		for res := range records {
+			if res.Batch != nil {
+				res.Batch.Release()
+			}
+			select {
+			case <-firstRead:
+			default:
+				close(firstRead)
+			}
+		}
+		// Simulate a destination that ignores ctx cancellation after draining and returns nil.
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	require.NoError(t, loop.processResult(ctx, source.RecordBatchResult{
+		TableName: "public.items", CDCStageWithoutMerge: true, Batch: snapshotChunkTestBatch(mem, 1),
+	}))
+	<-firstRead
+	cancel()
+
+	// Dropping batch 2 on a canceled context must return context.Canceled, never nil.
+	err := loop.processResult(ctx, source.RecordBatchResult{
+		TableName: "public.items", CDCStageWithoutMerge: true, Batch: snapshotChunkTestBatch(mem, 2),
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, dest.mergeCalls)
+	require.Empty(t, committer.committed())
+}
+
+func TestBatchCatchUpTickerDoesNotPrematurelyFlushStagedWAL(t *testing.T) {
+	loop, dest, _, committer := snapshotChunkTestLoop(t)
+	loop.opts.FlushInterval = 5 * time.Millisecond
+	defer loop.abortStagedWAL()
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	t.Cleanup(func() { mem.AssertSize(t, 0) })
+
+	firstRead := make(chan struct{})
+	var writes atomic.Int32
+	var merges atomic.Int32
+	dest.write = func(_ context.Context, records <-chan source.RecordBatchResult, _ destination.WriteOptions) error {
+		writes.Add(1)
+		for res := range records {
+			if res.Batch != nil {
+				res.Batch.Release()
+			}
+			select {
+			case <-firstRead:
+			default:
+				close(firstRead)
+			}
+		}
+		return nil
+	}
+	dest.merge = func(ctx context.Context, opts destination.MergeOptions) error {
+		merges.Add(1)
+		return dest.fakeDestination.MergeTable(ctx, opts)
+	}
+
+	records := make(chan source.RecordBatchResult, 4)
+	done := make(chan error, 1)
+	go func() {
+		done <- loop.run(t.Context(), records)
+	}()
+
+	records <- source.RecordBatchResult{
+		TableName:            "public.items",
+		CDCStageWithoutMerge: true,
+		Batch:                snapshotChunkTestBatch(mem, 1),
+		CommitToken:          source.CDCStateCommitToken{Position: "00000000/00000015", SourceCommitToken: "mid"},
+	}
+	<-firstRead
+
+	// Wait through several ticker intervals; the open stagedWAL session must not flush early.
+	time.Sleep(35 * time.Millisecond)
+	require.Zero(t, merges.Load())
+	require.Empty(t, committer.committed())
+
+	records <- source.RecordBatchResult{
+		TableName:            "public.items",
+		CDCStageWithoutMerge: true,
+		Batch:                snapshotChunkTestBatch(mem, 2),
+	}
+	records <- source.RecordBatchResult{
+		CDCFlush:    true,
+		CommitToken: source.CDCStateCommitToken{Position: "00000000/00000020", SourceCommitToken: "barrier"},
+	}
+	close(records)
+
+	require.NoError(t, <-done)
+	require.Equal(t, int32(1), writes.Load())
+	require.Len(t, dest.mergeCalls, 1)
+	require.Len(t, committer.committed(), 1)
+}

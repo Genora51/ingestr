@@ -125,7 +125,7 @@ func (l *flushLoop) stageWithoutMerge(ctx context.Context, res source.RecordBatc
 	select {
 	case <-session.ctx.Done():
 		res.Batch.Release()
-		return l.closeStagedWAL(ctx)
+		return l.closeCanceledStagedWAL(ctx, session)
 	default:
 	}
 
@@ -150,7 +150,7 @@ func (l *flushLoop) stageWithoutMerge(ctx context.Context, res source.RecordBatc
 		return nil
 	case <-session.ctx.Done():
 		res.Batch.Release()
-		return l.closeStagedWAL(ctx)
+		return l.closeCanceledStagedWAL(ctx, session)
 	}
 }
 
@@ -198,6 +198,16 @@ func (l *flushLoop) startStagedWALWriter(session *stagedWALSession, tableName st
 	return writer
 }
 
+func (l *flushLoop) closeCanceledStagedWAL(ctx context.Context, session *stagedWALSession) error {
+	if err := l.closeStagedWAL(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return session.ctx.Err()
+}
+
 func (l *flushLoop) closeStagedWAL(ctx context.Context) error {
 	session := l.stagedWAL
 	if session == nil {
@@ -214,6 +224,9 @@ func (l *flushLoop) closeStagedWAL(ctx context.Context) error {
 		return session.firstErr
 	}
 	if err := connectorLeaseLoss(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	for _, writer := range session.writers {

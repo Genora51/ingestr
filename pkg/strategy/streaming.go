@@ -636,7 +636,7 @@ func (l *flushLoop) run(ctx context.Context, records <-chan source.RecordBatchRe
 				if err := connectorLeaseLoss(ctx); err != nil {
 					return l.abortLeaseLoss(records, err)
 				}
-				if l.buffered == 0 && !l.tokenDirty {
+				if l.stagedWAL != nil || (l.buffered == 0 && !l.tokenDirty) {
 					continue
 				}
 				if err := l.flush(ctx); err != nil {

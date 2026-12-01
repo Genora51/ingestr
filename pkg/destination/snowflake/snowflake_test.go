@@ -3,8 +3,11 @@ package snowflake
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"regexp"
 	"strings"
@@ -1703,4 +1706,123 @@ func TestWriteParallelCachesDescribeForStagingTable(t *testing.T) {
 	require.NoError(t, dest.WriteParallel(t.Context(), makeRecords(7), nonStagingOpts))
 
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+type blockingDescribeConnector struct {
+	mu      sync.Mutex
+	calls   int
+	started chan struct{}
+	release chan struct{}
+	results [][]string
+}
+
+func (c *blockingDescribeConnector) Connect(context.Context) (driver.Conn, error) {
+	return &blockingDescribeConn{c: c}, nil
+}
+
+func (c *blockingDescribeConnector) Driver() driver.Driver { return nil }
+
+type blockingDescribeConn struct {
+	c *blockingDescribeConnector
+}
+
+func (c *blockingDescribeConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("unsupported")
+}
+func (c *blockingDescribeConn) Close() error              { return nil }
+func (c *blockingDescribeConn) Begin() (driver.Tx, error) { return nil, errors.New("unsupported") }
+
+func (c *blockingDescribeConn) QueryContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.c.mu.Lock()
+	call := c.c.calls
+	c.c.calls++
+	cols := c.c.results[min(call, len(c.c.results)-1)]
+	c.c.mu.Unlock()
+
+	if call == 0 {
+		close(c.c.started)
+		<-c.c.release
+	}
+	return &stringColumnRows{values: cols}, nil
+}
+
+type stringColumnRows struct {
+	values []string
+	idx    int
+}
+
+func (r *stringColumnRows) Columns() []string { return []string{"name"} }
+func (r *stringColumnRows) Close() error      { return nil }
+func (r *stringColumnRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.values) {
+		return io.EOF
+	}
+	dest[0] = r.values[r.idx]
+	r.idx++
+	return nil
+}
+
+func TestCachedColumnNamesDoesNotStoreStaleAfterConcurrentInvalidation(t *testing.T) {
+	const tableFQN = `"PUBLIC"."EVENTS_STAGING"`
+	for _, tc := range []struct {
+		name       string
+		invalidate func(*SnowflakeDestination)
+	}{
+		{
+			name:       "single_table_invalidation",
+			invalidate: func(d *SnowflakeDestination) { d.invalidateColumnNames(tableFQN) },
+		},
+		{
+			name:       "global_invalidation",
+			invalidate: func(d *SnowflakeDestination) { d.invalidateAllColumnNames() },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			connector := &blockingDescribeConnector{
+				started: make(chan struct{}),
+				release: make(chan struct{}),
+				results: [][]string{
+					{"ID", "DATA"},
+					{"ID", "DATA", "EXTRA"},
+				},
+			}
+			db := sql.OpenDB(connector)
+			defer func() { _ = db.Close() }()
+			dest := &SnowflakeDestination{db: db}
+
+			type result struct {
+				cols []string
+				err  error
+			}
+			firstDone := make(chan result, 1)
+			go func() {
+				cols, err := dest.cachedColumnNames(t.Context(), tableFQN)
+				firstDone <- result{cols: cols, err: err}
+			}()
+
+			<-connector.started
+			tc.invalidate(dest)
+			close(connector.release)
+
+			first := <-firstDone
+			require.NoError(t, first.err)
+			require.Equal(t, []string{"ID", "DATA"}, first.cols)
+
+			// Because an invalidation occurred while the first DESCRIBE was in flight,
+			// the stale result must not have been cached; the next lookup re-describes.
+			second, err := dest.cachedColumnNames(t.Context(), tableFQN)
+			require.NoError(t, err)
+			require.Equal(t, []string{"ID", "DATA", "EXTRA"}, second)
+
+			// A third lookup with no intervening invalidation must hit the cache.
+			third, err := dest.cachedColumnNames(t.Context(), tableFQN)
+			require.NoError(t, err)
+			require.Equal(t, []string{"ID", "DATA", "EXTRA"}, third)
+
+			connector.mu.Lock()
+			calls := connector.calls
+			connector.mu.Unlock()
+			require.Equal(t, 2, calls)
+		})
+	}
 }

@@ -44,6 +44,7 @@ type SnowflakeDestination struct {
 
 	columnNamesMu    sync.RWMutex
 	columnNamesCache map[string][]string
+	columnNamesGen   uint64
 }
 
 func NewSnowflakeDestination() *SnowflakeDestination {
@@ -1462,6 +1463,7 @@ func (d *SnowflakeDestination) cachedColumnNames(ctx context.Context, tableFQN s
 		d.columnNamesMu.RUnlock()
 		return cloned, nil
 	}
+	gen := d.columnNamesGen
 	d.columnNamesMu.RUnlock()
 
 	cols, err := d.describeColumnNames(ctx, tableFQN)
@@ -1470,10 +1472,12 @@ func (d *SnowflakeDestination) cachedColumnNames(ctx context.Context, tableFQN s
 	}
 
 	d.columnNamesMu.Lock()
-	if d.columnNamesCache == nil {
-		d.columnNamesCache = make(map[string][]string)
+	if d.columnNamesGen == gen {
+		if d.columnNamesCache == nil {
+			d.columnNamesCache = make(map[string][]string)
+		}
+		d.columnNamesCache[tableFQN] = slices.Clone(cols)
 	}
-	d.columnNamesCache[tableFQN] = slices.Clone(cols)
 	d.columnNamesMu.Unlock()
 	return cols, nil
 }
@@ -1481,12 +1485,14 @@ func (d *SnowflakeDestination) cachedColumnNames(ctx context.Context, tableFQN s
 func (d *SnowflakeDestination) invalidateColumnNames(tableFQN string) {
 	d.columnNamesMu.Lock()
 	delete(d.columnNamesCache, tableFQN)
+	d.columnNamesGen++
 	d.columnNamesMu.Unlock()
 }
 
 func (d *SnowflakeDestination) invalidateAllColumnNames() {
 	d.columnNamesMu.Lock()
 	clear(d.columnNamesCache)
+	d.columnNamesGen++
 	d.columnNamesMu.Unlock()
 }
 
