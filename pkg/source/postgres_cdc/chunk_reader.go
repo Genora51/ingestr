@@ -419,37 +419,13 @@ func (r *chunkReader) apply(ctx context.Context, groups []DecodedChanges) error 
 }
 
 func (r *chunkReader) flushReady(ctx context.Context) error {
-	return r.withAccumulatorResults(ctx, func(results chan<- source.RecordBatchResult) error {
-		return r.accum.flushReadyContext(ctx, results, nil)
-	})
+	r.accum.emit = r.emit
+	return r.accum.flushReadyContext(ctx, r.results, nil)
 }
 
 func (r *chunkReader) flushAll(ctx context.Context) error {
-	return r.withAccumulatorResults(ctx, func(results chan<- source.RecordBatchResult) error {
-		return r.accum.flushAllContext(ctx, results, nil)
-	})
-}
-
-func (r *chunkReader) withAccumulatorResults(ctx context.Context, flush func(chan<- source.RecordBatchResult) error) error {
-	if r.multi && !r.stageCatchUp {
-		return flush(r.results)
-	}
-	// Accumulators key by native table identity; single-table consumers use
-	// the empty table name. Forward synchronously with bounded buffering.
-	results := make(chan source.RecordBatchResult, 1)
-	done := make(chan error, 1)
-	go func() { done <- flush(results); close(results) }()
-	var forwardErr error
-	for result := range results {
-		if forwardErr != nil {
-			if result.Batch != nil {
-				result.Batch.Release()
-			}
-			continue
-		}
-		forwardErr = r.emit(ctx, result)
-	}
-	return errors.Join(forwardErr, <-done)
+	r.accum.emit = r.emit
+	return r.accum.flushAllContext(ctx, r.results, nil)
 }
 
 func (r *chunkReader) catchUp(ctx context.Context, timing *source.CDCChunkTiming) error {

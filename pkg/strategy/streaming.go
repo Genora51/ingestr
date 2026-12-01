@@ -584,6 +584,7 @@ type flushLoop struct {
 	// stagingOnly copies pending batches into the staging table and returns
 	// without merging or acknowledging the source.
 	stagingOnly bool
+	stagedWAL   *stagedWALSession
 }
 
 func newFlushLoop(dest destination.Destination, cfg *config.IngestConfig, opts StreamingOptions, tables map[string]*streamTableState) *flushLoop {
@@ -597,6 +598,7 @@ func newFlushLoop(dest destination.Destination, cfg *config.IngestConfig, opts S
 }
 
 func (l *flushLoop) run(ctx context.Context, records <-chan source.RecordBatchResult) error {
+	defer l.abortStagedWAL()
 	defer l.releasePending()
 
 	ticker := time.NewTicker(l.opts.FlushInterval)
@@ -620,6 +622,15 @@ func (l *flushLoop) run(ctx context.Context, records <-chan source.RecordBatchRe
 					return l.finalFlush(ctx)
 				}
 				res = next
+
+			case <-l.stagedWALFailed():
+				if ctx.Err() != nil {
+					return l.shutdown(ctx, records)
+				}
+				if loss := connectorLeaseLoss(ctx); loss != nil {
+					return l.abortLeaseLoss(records, loss)
+				}
+				return l.closeStagedWAL(ctx)
 
 			case <-ticker.C:
 				if err := connectorLeaseLoss(ctx); err != nil {
@@ -768,6 +779,12 @@ func (l *flushLoop) tableState(sourceTable string) (*streamTableState, bool) {
 
 func (l *flushLoop) handleResult(ctx context.Context, res source.RecordBatchResult) error {
 	if !res.Truncate {
+		if res.Batch != nil && l.stagedWAL != nil {
+			if err := l.closeStagedWAL(ctx); err != nil {
+				res.Batch.Release()
+				return err
+			}
+		}
 		if res.Batch != nil {
 			if st, ok := l.tableState(res.TableName); ok && st.pendingRows > 0 && st.pendingSnapshot != res.CDCSnapshot {
 				if err := l.flush(ctx); err != nil {
@@ -1098,6 +1115,9 @@ func (l *flushLoop) refreshTableSchema(ctx context.Context, ti source.SourceTabl
 				return err
 			}
 		}
+		if err := l.opts.StateManager.BindDestinationIncarnation(ctx, stateTable, st.destTable); err != nil {
+			return fmt.Errorf("failed to bind CDC destination before schema change for %s: %w", stateTable, err)
+		}
 		var err error
 		expectedIncarnation, err = l.opts.StateManager.BoundDestinationIncarnation(stateTable)
 		if err != nil {
@@ -1160,27 +1180,15 @@ func sameColumnNullability(left, right *schema.TableSchema) bool {
 }
 
 func (l *flushLoop) hasStagedWAL() bool {
+	if l.stagedWAL != nil {
+		return true
+	}
 	for _, st := range l.tables {
 		if st.stagedUnmerged {
 			return true
 		}
 	}
 	return false
-}
-
-// stageWithoutMerge copies one batch catch-up page into the staging table.
-// The publishing flush that follows the barrier merges every staged page once.
-func (l *flushLoop) stageWithoutMerge(ctx context.Context, res source.RecordBatchResult) error {
-	if res.Batch == nil {
-		return nil
-	}
-	l.buffer(res)
-	if l.buffered == 0 {
-		return nil
-	}
-	l.stagingOnly = true
-	defer func() { l.stagingOnly = false }()
-	return l.flush(ctx)
 }
 
 func (l *flushLoop) buffer(res source.RecordBatchResult) {
@@ -1270,7 +1278,13 @@ func (l *flushLoop) buffer(res source.RecordBatchResult) {
 // re-delivers all tables from the last committed position.
 func (l *flushLoop) flush(ctx context.Context) error {
 	if err := connectorLeaseLoss(ctx); err != nil {
+		l.abortStagedWAL()
 		return err
+	}
+	if !l.stagingOnly {
+		if err := l.closeStagedWAL(ctx); err != nil {
+			return err
+		}
 	}
 	start := time.Now()
 	loadTimestamp := start.UTC().Truncate(time.Microsecond)
@@ -1278,12 +1292,25 @@ func (l *flushLoop) flush(ctx context.Context) error {
 	boundSourceTables := make(map[string]string)
 	if l.opts.StateManager != nil {
 		for recordTable, st := range l.tables {
+			hasWork := st.pendingRows > 0 || (!l.stagingOnly && st.stagedUnmerged)
+			if l.stagingOnly {
+				if !hasWork || st.stagingTable != "" {
+					continue
+				}
+			} else if !hasWork && len(l.pendingState.SnapshotPositions) == 0 {
+				continue
+			}
 			sourceTable := l.stateSourceTable(recordTable)
 			if sourceTable == "" {
 				var err error
 				sourceTable, err = l.opts.StateManager.SourceTableForDestination(st.destTable)
 				if err != nil {
 					return err
+				}
+			}
+			if !hasWork {
+				if _, completingSnapshot := l.pendingState.SnapshotPositions[sourceTable]; !completingSnapshot {
+					continue
 				}
 			}
 			if err := l.opts.StateManager.BindDestinationIncarnation(ctx, sourceTable, st.destTable); err != nil {
@@ -1654,6 +1681,10 @@ func (l *flushLoop) shutdown(ctx context.Context, records <-chan source.RecordBa
 	if err := connectorLeaseLoss(ctx); err != nil {
 		return l.abortLeaseLoss(records, err)
 	}
+	if l.hasStagedWAL() {
+		l.abortStagedWAL()
+		return ctx.Err()
+	}
 	deadline := time.NewTimer(streamDrainTimeout)
 	defer deadline.Stop()
 	drainCtx, cancel := detachedLeaseContext(ctx, streamFinalFlushTimeout)
@@ -1666,12 +1697,12 @@ drain:
 			if !ok {
 				break drain
 			}
-			if res.CDCSnapshotChunk != nil || res.CDCSnapshotChunkEnd != nil {
+			if res.CDCSnapshotChunk != nil || res.CDCSnapshotChunkEnd != nil || res.CDCStageWithoutMerge {
 				if res.Batch != nil {
 					res.Batch.Release()
 				}
-				// A partial snapshot has no checkpoint. Let the executor cancel
-				// and drain it without treating its pages as ordinary WAL.
+				// A partial snapshot or unmerged staged catch-up has no checkpoint.
+				// Let the executor cancel and drain it without committing partial work.
 				return ctx.Err()
 			}
 			if res.Err != nil {
@@ -1713,12 +1744,16 @@ drain:
 // writes still carry query annotations.
 func (l *flushLoop) finalFlush(ctx context.Context) error {
 	if err := connectorLeaseLoss(ctx); err != nil {
+		l.abortStagedWAL()
 		l.discardPending()
 		return err
 	}
 	flushCtx, cancel := detachedLeaseContext(ctx, streamFinalFlushTimeout)
 	defer cancel()
 
+	if err := l.closeStagedWAL(flushCtx); err != nil {
+		return err
+	}
 	if l.buffered == 0 && !l.tokenDirty {
 		return nil
 	}
@@ -1784,6 +1819,7 @@ func detachedLeaseContext(ctx context.Context, timeout time.Duration) (context.C
 }
 
 func (l *flushLoop) abortLeaseLoss(records <-chan source.RecordBatchResult, loss error) error {
+	l.abortStagedWAL()
 	l.discardPending()
 	timer := time.NewTimer(streamDrainTimeout)
 	defer timer.Stop()

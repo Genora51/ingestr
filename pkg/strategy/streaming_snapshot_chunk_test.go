@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,8 +21,9 @@ import (
 
 type snapshotChunkTestDestination struct {
 	*chunkedAdapterDestination
-	write func(context.Context, <-chan source.RecordBatchResult, destination.WriteOptions) error
-	merge func(context.Context, destination.MergeOptions) error
+	write    func(context.Context, <-chan source.RecordBatchResult, destination.WriteOptions) error
+	merge    func(context.Context, destination.MergeOptions) error
+	truncate func(context.Context, string, string) error
 }
 
 func (d *snapshotChunkTestDestination) WriteParallel(ctx context.Context, records <-chan source.RecordBatchResult, opts destination.WriteOptions) error {
@@ -35,6 +38,13 @@ func (d *snapshotChunkTestDestination) MergeTable(ctx context.Context, opts dest
 		return d.merge(ctx, opts)
 	}
 	return d.fakeDestination.MergeTable(ctx, opts)
+}
+
+func (d *snapshotChunkTestDestination) TruncateCDCTableIfIncarnation(ctx context.Context, table, expected string) error {
+	if d.truncate != nil {
+		return d.truncate(ctx, table, expected)
+	}
+	return d.cdcStateDestination.TruncateCDCTableIfIncarnation(ctx, table, expected)
 }
 
 func snapshotChunkTestLoop(t *testing.T) (*flushLoop, *snapshotChunkTestDestination, *CDCStateManager, *fakeCommitter) {
@@ -379,13 +389,19 @@ func TestStreamingSerialSnapshotDeferredChunkIsNotAcknowledgedWhenSourceEnds(t *
 
 func TestBatchCatchUpMergesStagedWALOnce(t *testing.T) {
 	loop, dest, _, committer := snapshotChunkTestLoop(t)
+	defer loop.abortStagedWAL()
 	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	t.Cleanup(func() { mem.AssertSize(t, 0) })
-	var writes int
+	var writes atomic.Int32
+	var receivedMu sync.Mutex
+	var received []int64
 	dest.write = func(_ context.Context, records <-chan source.RecordBatchResult, _ destination.WriteOptions) error {
-		writes++
+		writes.Add(1)
 		for result := range records {
 			if result.Batch != nil {
+				receivedMu.Lock()
+				received = append(received, result.Batch.Column(0).(*array.Int64).Int64Values()...)
+				receivedMu.Unlock()
 				result.Batch.Release()
 			}
 		}
@@ -401,7 +417,6 @@ func TestBatchCatchUpMergesStagedWALOnce(t *testing.T) {
 			TableName: "public.items", CDCStageWithoutMerge: true, Batch: snapshotChunkTestBatch(mem, id),
 		}))
 	}
-	require.Equal(t, 2, writes)
 	require.Zero(t, merges)
 	require.Empty(t, committer.committed())
 	require.True(t, loop.tables["public.items"].stagedUnmerged)
@@ -410,8 +425,322 @@ func TestBatchCatchUpMergesStagedWALOnce(t *testing.T) {
 		CDCFlush:    true,
 		CommitToken: source.CDCStateCommitToken{Position: "00000000/00000030", SourceCommitToken: "barrier"},
 	}))
-	require.Equal(t, 2, writes)
+	require.Equal(t, int32(1), writes.Load())
+	require.Equal(t, []int64{1, 2}, received)
 	require.Equal(t, 1, merges)
 	require.Len(t, committer.committed(), 1)
 	require.False(t, loop.tables["public.items"].stagedUnmerged)
+}
+
+type countingIncarnationDestination struct {
+	*snapshotChunkTestDestination
+	incarnationCalls atomic.Int64
+}
+
+func (d *countingIncarnationDestination) CDCTargetIncarnation(ctx context.Context, table string) (string, bool, error) {
+	d.incarnationCalls.Add(1)
+	return d.snapshotChunkTestDestination.CDCTargetIncarnation(ctx, table)
+}
+
+func multiTableBatchCatchUpLoop(t *testing.T, tableNames []string) (*flushLoop, *countingIncarnationDestination, *CDCStateManager, *fakeCommitter) {
+	t.Helper()
+	base := &snapshotChunkTestDestination{chunkedAdapterDestination: &chunkedAdapterDestination{newCDCStateDestination()}}
+	dest := &countingIncarnationDestination{snapshotChunkTestDestination: base}
+	manager, err := NewCDCStateManager(dest, "batch-catchup", "raw.items", "")
+	require.NoError(t, err)
+
+	tables := make(map[string]*streamTableState, len(tableNames))
+	snapshotPositions := make(map[string]string, len(tableNames))
+	for _, sourceTable := range tableNames {
+		destTable := "raw." + sourceTable
+		require.NoError(t, manager.RegisterTable(t.Context(), sourceTable, destTable))
+		st := mergeTableState(destTable)
+		st.isCDC = true
+		st.schema.Columns = append(st.schema.Columns,
+			schema.Column{Name: destination.CDCLSNColumn, DataType: schema.TypeString},
+			schema.Column{Name: destination.CDCDeletedColumn, DataType: schema.TypeBoolean},
+		)
+		tables[sourceTable] = st
+		snapshotPositions[sourceTable] = "00000000/00000010"
+	}
+	require.NoError(t, manager.BeginRun(t.Context(), false))
+	require.NoError(t, manager.Persist(t.Context(), source.CDCStateCommitToken{SnapshotPositions: snapshotPositions}))
+	dest.incarnationCalls.Store(0)
+
+	committer := &fakeCommitter{}
+	cfg := config.DefaultConfig()
+	cfg.CDCDeleteBehavior = config.CDCDeleteHard
+	loop := newFlushLoop(dest, cfg, StreamingOptions{
+		Strategy: config.StrategyMerge, StateManager: manager, Committer: committer,
+		FlushInterval: time.Hour, FlushRecords: 1_000_000,
+	}, tables)
+	return loop, dest, manager, committer
+}
+
+func TestBatchCatchUpPipelinedMultiTableOverlap(t *testing.T) {
+	loop, dest, _, committer := multiTableBatchCatchUpLoop(t, []string{"public.items", "public.orders", "public.quiet"})
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	t.Cleanup(func() { mem.AssertSize(t, 0) })
+
+	firstBatchReceived := make(chan struct{})
+	var mu sync.Mutex
+	writesByTable := make(map[string]int)
+	idsByTable := make(map[string][]int64)
+	dest.write = func(_ context.Context, records <-chan source.RecordBatchResult, opts destination.WriteOptions) error {
+		mu.Lock()
+		writesByTable[opts.Table]++
+		mu.Unlock()
+		first := true
+		for result := range records {
+			if result.Batch != nil {
+				ids := result.Batch.Column(0).(*array.Int64).Int64Values()
+				mu.Lock()
+				idsByTable[opts.Table] = append(idsByTable[opts.Table], ids...)
+				mu.Unlock()
+				result.Batch.Release()
+				if first && opts.Table == "raw.public.items_staging" {
+					first = false
+					close(firstBatchReceived)
+				}
+			}
+		}
+		return nil
+	}
+
+	records := make(chan source.RecordBatchResult, 16)
+	done := make(chan error, 1)
+	go func() {
+		done <- loop.run(t.Context(), records)
+	}()
+
+	records <- source.RecordBatchResult{TableName: "public.items", CDCStageWithoutMerge: true, Batch: snapshotChunkTestBatch(mem, 1)}
+	select {
+	case <-firstBatchReceived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("staged WAL writer did not start consuming while source was still open")
+	}
+
+	// While public.items's WriteParallel is still open, send more batches for
+	// both public.items and public.orders without blocking.
+	records <- source.RecordBatchResult{TableName: "public.items", CDCStageWithoutMerge: true, Batch: snapshotChunkTestBatch(mem, 2)}
+	records <- source.RecordBatchResult{TableName: "public.orders", CDCStageWithoutMerge: true, Batch: snapshotChunkTestBatch(mem, 10)}
+	records <- source.RecordBatchResult{TableName: "public.items", CDCStageWithoutMerge: true, Batch: snapshotChunkTestBatch(mem, 3)}
+	records <- source.RecordBatchResult{TableName: "public.orders", CDCStageWithoutMerge: true, Batch: snapshotChunkTestBatch(mem, 20)}
+	records <- source.RecordBatchResult{
+		CDCFlush:    true,
+		CommitToken: source.CDCStateCommitToken{Position: "00000000/00000030", SourceCommitToken: "barrier"},
+	}
+	close(records)
+
+	require.NoError(t, <-done)
+	require.Equal(t, map[string]int{
+		"raw.public.items_staging":  1,
+		"raw.public.orders_staging": 1,
+	}, writesByTable)
+	require.Equal(t, []int64{1, 2, 3}, idsByTable["raw.public.items_staging"])
+	require.Equal(t, []int64{10, 20}, idsByTable["raw.public.orders_staging"])
+	require.Len(t, dest.mergeCalls, 2)
+	require.Len(t, committer.committed(), 1)
+}
+
+func TestBatchCatchUpSkipsIncarnationQueriesWhileStagingAndForQuietTables(t *testing.T) {
+	tableNames := []string{"public.active", "public.quiet1", "public.quiet2", "public.quiet3", "public.quiet4"}
+	loop, dest, _, committer := multiTableBatchCatchUpLoop(t, tableNames)
+	defer loop.abortStagedWAL()
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	t.Cleanup(func() { mem.AssertSize(t, 0) })
+
+	dest.write = func(_ context.Context, records <-chan source.RecordBatchResult, _ destination.WriteOptions) error {
+		for result := range records {
+			if result.Batch != nil {
+				result.Batch.Release()
+			}
+		}
+		return nil
+	}
+
+	for id := int64(1); id <= 5; id++ {
+		require.NoError(t, loop.processResult(t.Context(), source.RecordBatchResult{
+			TableName: "public.active", CDCStageWithoutMerge: true, Batch: snapshotChunkTestBatch(mem, id),
+		}))
+	}
+	require.Zero(t, dest.incarnationCalls.Load(), "staging-only batches must not query destination incarnations")
+
+	require.NoError(t, loop.processResult(t.Context(), source.RecordBatchResult{
+		CDCFlush:    true,
+		CommitToken: source.CDCStateCommitToken{Position: "00000000/00000030", SourceCommitToken: "barrier"},
+	}))
+	// 1 BindDestinationIncarnation for the single active table + 5 pre-write + 5 post-write checks in Persist.
+	require.Equal(t, int64(1+len(tableNames)*2), dest.incarnationCalls.Load())
+	require.Len(t, dest.mergeCalls, 1)
+	require.Len(t, committer.committed(), 1)
+}
+
+func TestBatchCatchUpDetectsDestinationReplacementAtBarrier(t *testing.T) {
+	loop, dest, manager, committer := multiTableBatchCatchUpLoop(t, []string{"public.items", "public.orders"})
+	defer loop.abortStagedWAL()
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	t.Cleanup(func() { mem.AssertSize(t, 0) })
+
+	dest.write = func(_ context.Context, records <-chan source.RecordBatchResult, _ destination.WriteOptions) error {
+		for result := range records {
+			if result.Batch != nil {
+				result.Batch.Release()
+			}
+		}
+		return nil
+	}
+
+	require.NoError(t, loop.processResult(t.Context(), source.RecordBatchResult{
+		TableName: "public.items", CDCStageWithoutMerge: true, Batch: snapshotChunkTestBatch(mem, 1),
+	}))
+	dest.stateMu.Lock()
+	dest.incarnations["raw.public.items"] = "recreated-target"
+	dest.stateMu.Unlock()
+
+	err := loop.processResult(t.Context(), source.RecordBatchResult{
+		CDCFlush:    true,
+		CommitToken: source.CDCStateCommitToken{Position: "00000000/00000030", SourceCommitToken: "barrier"},
+	})
+	require.ErrorContains(t, err, "was replaced after its completed snapshot")
+	require.Empty(t, dest.mergeCalls)
+	require.Empty(t, committer.committed())
+	position, posErr := manager.ResumePosition(t.Context(), "public.items")
+	require.NoError(t, posErr)
+	require.Empty(t, position)
+}
+
+func TestBatchCatchUpWriterFailureFailsFastAndDoesNotAcknowledge(t *testing.T) {
+	loop, dest, manager, committer := snapshotChunkTestLoop(t)
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	t.Cleanup(func() { mem.AssertSize(t, 0) })
+
+	injected := errors.New("snowflake PUT failed")
+	dest.write = func(_ context.Context, records <-chan source.RecordBatchResult, _ destination.WriteOptions) error {
+		res, ok := <-records
+		if ok && res.Batch != nil {
+			res.Batch.Release()
+		}
+		return injected
+	}
+
+	// Keep records open to prove run() fails immediately on background writer
+	// error without waiting for another source batch.
+	records := make(chan source.RecordBatchResult, 4)
+	records <- source.RecordBatchResult{TableName: "public.items", CDCStageWithoutMerge: true, Batch: snapshotChunkTestBatch(mem, 1)}
+	records <- source.RecordBatchResult{TableName: "public.items", CDCStageWithoutMerge: true, Batch: snapshotChunkTestBatch(mem, 2)}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err := loop.run(ctx, records)
+	require.ErrorIs(t, err, injected)
+	require.NoError(t, ctx.Err(), "run waited for timeout instead of failing fast")
+	close(records)
+	drainAndRelease(records)
+
+	require.Empty(t, dest.mergeCalls)
+	require.Empty(t, committer.committed())
+	position, posErr := manager.ResumePosition(t.Context(), "public.items")
+	require.NoError(t, posErr)
+	require.Equal(t, "00000000/00000010", position)
+}
+
+func TestBatchCatchUpCancelAbortsStagedWritersWithoutCommit(t *testing.T) {
+	loop, dest, manager, committer := snapshotChunkTestLoop(t)
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	t.Cleanup(func() { mem.AssertSize(t, 0) })
+
+	started := make(chan struct{})
+	writerCanceled := make(chan struct{})
+	dest.write = func(ctx context.Context, records <-chan source.RecordBatchResult, _ destination.WriteOptions) error {
+		res := <-records
+		if res.Batch != nil {
+			res.Batch.Release()
+		}
+		close(started)
+		<-ctx.Done()
+		close(writerCanceled)
+		return ctx.Err()
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	records := make(chan source.RecordBatchResult, 2)
+	done := make(chan error, 1)
+	go func() {
+		done <- loop.run(ctx, records)
+	}()
+
+	records <- source.RecordBatchResult{TableName: "public.items", CDCStageWithoutMerge: true, Batch: snapshotChunkTestBatch(mem, 1)}
+	<-started
+	cancel()
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not exit after cancellation")
+	}
+	select {
+	case <-writerCanceled:
+	default:
+		t.Fatal("staged WAL writer was not canceled")
+	}
+	close(records)
+	require.Empty(t, dest.mergeCalls)
+	require.Empty(t, committer.committed())
+	position, posErr := manager.ResumePosition(t.Context(), "public.items")
+	require.NoError(t, posErr)
+	require.Equal(t, "00000000/00000010", position)
+}
+
+func TestBatchCatchUpTruncateFlushesStagedWALBeforeTruncating(t *testing.T) {
+	loop, dest, _, committer := snapshotChunkTestLoop(t)
+	defer loop.abortStagedWAL()
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	t.Cleanup(func() { mem.AssertSize(t, 0) })
+
+	var mu sync.Mutex
+	var events []string
+	dest.write = func(_ context.Context, records <-chan source.RecordBatchResult, _ destination.WriteOptions) error {
+		var ids []int64
+		for result := range records {
+			if result.Batch != nil {
+				ids = append(ids, result.Batch.Column(0).(*array.Int64).Int64Values()...)
+				result.Batch.Release()
+			}
+		}
+		mu.Lock()
+		events = append(events, fmt.Sprintf("write:%v", ids))
+		mu.Unlock()
+		return nil
+	}
+	dest.merge = func(ctx context.Context, opts destination.MergeOptions) error {
+		mu.Lock()
+		events = append(events, "merge")
+		mu.Unlock()
+		return dest.fakeDestination.MergeTable(ctx, opts)
+	}
+	dest.truncate = func(ctx context.Context, table, expected string) error {
+		mu.Lock()
+		events = append(events, "truncate:"+table)
+		mu.Unlock()
+		return dest.cdcStateDestination.TruncateCDCTableIfIncarnation(ctx, table, expected)
+	}
+
+	require.NoError(t, loop.processResult(t.Context(), source.RecordBatchResult{
+		TableName: "public.items", CDCStageWithoutMerge: true, Batch: snapshotChunkTestBatch(mem, 1),
+	}))
+	require.NoError(t, loop.processResult(t.Context(), source.RecordBatchResult{
+		TableName: "public.items", Truncate: true, CDCWALTruncate: true,
+	}))
+	require.NoError(t, loop.processResult(t.Context(), source.RecordBatchResult{
+		TableName: "public.items", CDCStageWithoutMerge: true, Batch: snapshotChunkTestBatch(mem, 2),
+	}))
+	require.NoError(t, loop.processResult(t.Context(), source.RecordBatchResult{
+		CDCFlush:    true,
+		CommitToken: source.CDCStateCommitToken{Position: "00000000/00000030", SourceCommitToken: "barrier"},
+	}))
+
+	require.Equal(t, []string{"write:[1]", "merge", "truncate:raw.items", "write:[2]", "merge"}, events)
+	require.Len(t, committer.committed(), 1)
 }

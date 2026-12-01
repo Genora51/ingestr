@@ -2645,3 +2645,38 @@ func TestCDCStateCertifiedInRunRequiresStartedRun(t *testing.T) {
 	manager := restartedCDCStateManager(t, dest, "certified-not-started", map[string]string{"public.orders": "raw.orders"})
 	require.False(t, manager.CertifiedInRun("public.orders"))
 }
+
+type persistCountingIncarnationDestination struct {
+	*cdcStateDestination
+	calls int
+}
+
+func (d *persistCountingIncarnationDestination) CDCTargetIncarnation(ctx context.Context, table string) (string, bool, error) {
+	d.calls++
+	return d.cdcStateDestination.CDCTargetIncarnation(ctx, table)
+}
+
+func TestCDCStatePersistChecksKnownTableIncarnationOncePreWriteAndOncePostWrite(t *testing.T) {
+	dest := &persistCountingIncarnationDestination{cdcStateDestination: newCDCStateDestination()}
+	tables := map[string]string{
+		"public.orders": "raw.orders",
+		"public.items":  "raw.items",
+		"public.users":  "raw.users",
+	}
+	completeCDCStateRun(t, dest, "persist-incarnation-count", tables, "00000000/00000020", map[string]string{
+		"public.orders": "00000000/00000010",
+		"public.items":  "00000000/00000010",
+		"public.users":  "00000000/00000010",
+	})
+
+	restarted := restartedCDCStateManager(t, dest, "persist-incarnation-count", tables)
+	for table := range tables {
+		require.Equal(t, "00000000/00000020", mustKeyedResumePosition(t, restarted, table))
+	}
+	require.NoError(t, restarted.BeginRun(t.Context(), false))
+
+	dest.calls = 0
+	require.NoError(t, restarted.Persist(t.Context(), source.CDCStateCommitToken{Position: "00000000/00000030"}))
+	// One pre-write verification and one post-write verification per resumed table.
+	require.Equal(t, len(tables)*2, dest.calls)
+}

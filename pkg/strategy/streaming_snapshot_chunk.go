@@ -24,7 +24,7 @@ func (l *flushLoop) loadSnapshotChunk(ctx context.Context, records <-chan source
 	if !ok || st.stagingTable == "" || !st.isCDC {
 		return fmt.Errorf("snapshot chunk requires a CDC staging table for %q", begin.TableName)
 	}
-	if l.buffered > 0 || l.tokenDirty {
+	if l.buffered > 0 || l.tokenDirty || l.hasStagedWAL() {
 		if err := l.flush(ctx); err != nil {
 			return err
 		}

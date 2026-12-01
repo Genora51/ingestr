@@ -41,6 +41,9 @@ type SnowflakeDestination struct {
 	role      string
 
 	clusterByWarning sync.Once
+
+	columnNamesMu    sync.RWMutex
+	columnNamesCache map[string][]string
 }
 
 func NewSnowflakeDestination() *SnowflakeDestination {
@@ -112,6 +115,7 @@ func (d *SnowflakeDestination) PrepareTable(ctx context.Context, opts destinatio
 	}
 
 	fullTable := quoteFQN(tn)
+	d.invalidateColumnNames(fullTable)
 
 	if opts.DropFirst {
 		startDrop := time.Now()
@@ -136,6 +140,7 @@ func (d *SnowflakeDestination) PrepareTable(ctx context.Context, opts destinatio
 		config.LogFailedQuery(createSQL, err)
 		return fmt.Errorf("failed to create table: %w", err)
 	}
+	d.invalidateColumnNames(fullTable)
 	config.Debug("[DEST] CREATE TABLE took %v", time.Since(startCreate))
 
 	return nil
@@ -233,7 +238,7 @@ func (d *SnowflakeDestination) WriteParallel(ctx context.Context, records <-chan
 
 	tn := sfTable(opts.Table)
 	fullTable := quoteFQN(tn)
-	copyColumns, err := d.copyColumnsFor(ctx, fullTable, opts.Schema)
+	copyColumns, err := d.copyColumnsFor(ctx, fullTable, opts.Schema, opts.StagingTable)
 	if err != nil {
 		return err
 	}
@@ -719,11 +724,19 @@ func buildCopyIntoSQL(fullTable, stageName, loadID string, files []string, colum
 // so the COPY keeps matching by name. Naming only existing columns keeps the
 // explicit list of the transform COPY as tolerant of schema/table drift as
 // MATCH_BY_COLUMN_NAME was.
-func (d *SnowflakeDestination) copyColumnsFor(ctx context.Context, fullTable string, s *schema.TableSchema) ([]schema.Column, error) {
+func (d *SnowflakeDestination) copyColumnsFor(ctx context.Context, fullTable string, s *schema.TableSchema, stagingTable bool) ([]schema.Column, error) {
 	if s == nil || !hasJSONColumn(s.Columns) {
 		return nil, nil
 	}
-	tableColumns, err := d.describeColumnNames(ctx, fullTable)
+	var (
+		tableColumns []string
+		err          error
+	)
+	if stagingTable {
+		tableColumns, err = d.cachedColumnNames(ctx, fullTable)
+	} else {
+		tableColumns, err = d.describeColumnNames(ctx, fullTable)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to describe %s before COPY: %w", fullTable, err)
 	}
@@ -765,6 +778,10 @@ func (d *SnowflakeDestination) SwapTable(ctx context.Context, opts destination.S
 
 	stagingFull := quoteFQN(stagingTn)
 	targetFull := quoteFQN(targetTn)
+	defer func() {
+		d.invalidateColumnNames(stagingFull)
+		d.invalidateColumnNames(targetFull)
+	}()
 
 	// Replace only PrepareTables the staging side, so the target schema may
 	// not exist yet. Both SWAP WITH and the rename fallback require it.
@@ -1247,6 +1264,7 @@ func (d *SnowflakeDestination) SCD2Table(ctx context.Context, opts destination.S
 func (d *SnowflakeDestination) DropTable(ctx context.Context, table string) error {
 	ctx = d.annotate(ctx, annotation.StepCleanup)
 	fullTable := quoteFQN(sfTable(table))
+	d.invalidateColumnNames(fullTable)
 
 	dropSQL := fmt.Sprintf("DROP TABLE IF EXISTS %s", fullTable)
 	_, err := d.db.ExecContext(ctx, dropSQL)
@@ -1314,6 +1332,7 @@ func (d *SnowflakeDestination) annotate(ctx context.Context, step string) contex
 }
 
 func (d *SnowflakeDestination) Exec(ctx context.Context, sql string, args ...interface{}) error {
+	defer d.invalidateAllColumnNames()
 	if tag, ok := annotation.QueryTag(ctx); ok {
 		ctx = sf.WithQueryTag(ctx, tag)
 	}
@@ -1434,6 +1453,41 @@ func warnRewriteDropsTableProperties(tableFQN string, clusteringDropped bool) {
 	}
 	output.Warnf("Warning: Snowflake: changing an incompatible column type on %s recreated the table via CREATE OR REPLACE. These are dropped and must be re-applied: %s. Any Streams on the table become stale.\n",
 		tableFQN, strings.Join(props, ", "))
+}
+
+func (d *SnowflakeDestination) cachedColumnNames(ctx context.Context, tableFQN string) ([]string, error) {
+	d.columnNamesMu.RLock()
+	if cols, ok := d.columnNamesCache[tableFQN]; ok {
+		cloned := slices.Clone(cols)
+		d.columnNamesMu.RUnlock()
+		return cloned, nil
+	}
+	d.columnNamesMu.RUnlock()
+
+	cols, err := d.describeColumnNames(ctx, tableFQN)
+	if err != nil {
+		return nil, err
+	}
+
+	d.columnNamesMu.Lock()
+	if d.columnNamesCache == nil {
+		d.columnNamesCache = make(map[string][]string)
+	}
+	d.columnNamesCache[tableFQN] = slices.Clone(cols)
+	d.columnNamesMu.Unlock()
+	return cols, nil
+}
+
+func (d *SnowflakeDestination) invalidateColumnNames(tableFQN string) {
+	d.columnNamesMu.Lock()
+	delete(d.columnNamesCache, tableFQN)
+	d.columnNamesMu.Unlock()
+}
+
+func (d *SnowflakeDestination) invalidateAllColumnNames() {
+	d.columnNamesMu.Lock()
+	clear(d.columnNamesCache)
+	d.columnNamesMu.Unlock()
 }
 
 func (d *SnowflakeDestination) describeColumnNames(ctx context.Context, tableFQN string) ([]string, error) {

@@ -130,3 +130,65 @@ func TestChunkWALFilterPreservesJournalReplayAndTOAST(t *testing.T) {
 		require.NoError(t, r.accum.toast.close())
 	}
 }
+
+func TestChunkReaderDirectEmitStageCatchUp(t *testing.T) {
+	table := source.SourceTableInfo{
+		Name: "public.items", PrimaryKeys: []string{"id"},
+		Schema: addCDCColumns(&schema.TableSchema{
+			Name: "public.items", PrimaryKeys: []string{"id"},
+			Columns: []schema.Column{
+				{Name: "id", DataType: schema.TypeInt64},
+				{Name: "value", DataType: schema.TypeString, Nullable: true},
+			},
+		}),
+	}
+
+	for _, multi := range []bool{true, false} {
+		name := "single"
+		if multi {
+			name = "multi"
+		}
+		t.Run(name, func(t *testing.T) {
+			results := make(chan source.RecordBatchResult, 4)
+			state := chunkTestState("id")
+			state.Tables["public.items"].Done = true
+			r := &chunkReader{
+				state:        state,
+				multi:        multi,
+				results:      results,
+				stageCatchUp: true,
+				accum:        newBatchAccumulator(1, map[string]*schema.TableSchema{table.Name: table.Schema}),
+			}
+			t.Cleanup(func() { require.NoError(t, r.accum.toast.close()) })
+
+			require.NoError(t, r.apply(t.Context(), []DecodedChanges{{
+				TableName: table.Name,
+				LSN:       100,
+				Changes: []Change{
+					{Operation: "TRUNCATE", LSN: 100, Sequence: 1},
+					{Operation: "INSERT", LSN: 100, Sequence: 2, Values: []any{int64(42), "after-truncate"}},
+				},
+			}}))
+
+			require.Len(t, results, 2)
+			truncRes := <-results
+			require.True(t, truncRes.Truncate)
+			require.True(t, truncRes.CDCWALTruncate)
+			require.False(t, truncRes.CDCStageWithoutMerge, "truncate markers must flush/merge before truncating")
+			require.Nil(t, truncRes.Batch)
+
+			dataRes := <-results
+			require.True(t, dataRes.CDCStageWithoutMerge)
+			require.NotNil(t, dataRes.Batch)
+			if multi {
+				require.Equal(t, table.Name, truncRes.TableName)
+				require.Equal(t, table.Name, dataRes.TableName)
+			} else {
+				require.Empty(t, truncRes.TableName)
+				require.Empty(t, dataRes.TableName)
+			}
+			require.Equal(t, []int64{42}, dataRes.Batch.Column(0).(*array.Int64).Int64Values())
+			dataRes.Batch.Release()
+		})
+	}
+}

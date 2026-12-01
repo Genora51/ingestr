@@ -31,6 +31,7 @@ type batchAccumulator struct {
 	schemas map[string]*schema.TableSchema
 	toast   *toastState
 	durable func() pglogrepl.LSN
+	emit    func(context.Context, source.RecordBatchResult) error
 	changes map[string][]Change
 	// minLSN tracks the lowest (oldest) transaction LSN still buffered per
 	// table. Changes are added in non-decreasing LSN order, so the first group
@@ -331,7 +332,7 @@ func (a *batchAccumulator) flushTableContext(ctx context.Context, tableName stri
 		if len(changes) == 0 {
 			truncateToken = commitToken
 		}
-		if err := sendResult(ctx, results, source.RecordBatchResult{TableName: tableName, Truncate: true, CDCWALTruncate: true, CommitToken: truncateToken}); err != nil {
+		if err := a.send(ctx, results, source.RecordBatchResult{TableName: tableName, Truncate: true, CDCWALTruncate: true, CommitToken: truncateToken}); err != nil {
 			a.discard()
 			return err
 		}
@@ -352,7 +353,7 @@ func (a *batchAccumulator) flushTableContext(ctx context.Context, tableName stri
 
 	config.Debug("[CDC] Flushed %d buffered changes (%d rows after compaction) for table %s", buffered, len(changes), tableName)
 
-	if err := sendResult(ctx, results, source.RecordBatchResult{
+	if err := a.send(ctx, results, source.RecordBatchResult{
 		Batch:       batch,
 		TableName:   tableName,
 		CommitToken: commitToken,
@@ -361,6 +362,13 @@ func (a *batchAccumulator) flushTableContext(ctx context.Context, tableName stri
 		return err
 	}
 	return nil
+}
+
+func (a *batchAccumulator) send(ctx context.Context, results chan<- source.RecordBatchResult, result source.RecordBatchResult) error {
+	if a.emit != nil {
+		return a.emit(ctx, result)
+	}
+	return sendResult(ctx, results, result)
 }
 
 func sendResult(ctx context.Context, results chan<- source.RecordBatchResult, result source.RecordBatchResult) error {

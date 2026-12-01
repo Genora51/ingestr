@@ -62,7 +62,7 @@ func continuousSnapshotResult(res source.RecordBatchResult, recordTable, sourceT
 }
 
 func (l *flushLoop) loadContinuousSnapshot(ctx context.Context, records <-chan source.RecordBatchResult, first source.RecordBatchResult) (*source.RecordBatchResult, error) {
-	if l.buffered > 0 || l.tokenDirty {
+	if l.buffered > 0 || l.tokenDirty || l.hasStagedWAL() {
 		if err := l.flush(ctx); err != nil {
 			first.Batch.Release()
 			return nil, err

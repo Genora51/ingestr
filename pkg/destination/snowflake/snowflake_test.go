@@ -1608,3 +1608,99 @@ func TestSplitClusterByColumns(t *testing.T) {
 	assert.Empty(t, found)
 	assert.Empty(t, missing)
 }
+
+func TestWriteParallelCachesDescribeForStagingTable(t *testing.T) {
+	t.Setenv("INGESTR_SNOWFLAKE_FILE_SIZE_MB", "0")
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	makeRecords := func(id int64) <-chan source.RecordBatchResult {
+		arrowSchema := arrow.NewSchema([]arrow.Field{
+			{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+			{Name: "data", Type: schema.JSONArrowType, Nullable: true},
+		}, nil)
+		builder := array.NewRecordBuilder(mem, arrowSchema)
+		builder.Field(0).(*array.Int64Builder).Append(id)
+		builder.Field(1).(*array.ExtensionBuilder).Builder.(*array.StringBuilder).Append(`{"a":1}`)
+		record := builder.NewRecordBatch()
+		builder.Release()
+		ch := make(chan source.RecordBatchResult, 1)
+		ch <- source.RecordBatchResult{Batch: record}
+		close(ch)
+		return ch
+	}
+
+	writeSchema := &schema.TableSchema{Columns: []schema.Column{
+		{Name: "id", DataType: schema.TypeInt64},
+		{Name: "data", DataType: schema.TypeJSON},
+	}}
+	stagingOpts := destination.WriteOptions{
+		Table:        "public.events_staging",
+		Schema:       writeSchema,
+		Parallelism:  1,
+		StagingTable: true,
+	}
+
+	// Write 1: cache miss -> DESCRIBE TABLE once, then PUT + COPY.
+	mock.ExpectQuery("DESCRIBE TABLE").WillReturnRows(sqlmock.NewRows([]string{"name"}).AddRow("ID").AddRow("DATA"))
+	mock.ExpectExec("PUT file://batch_").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("COPY INTO").WillReturnResult(sqlmock.NewResult(0, 0))
+
+	// Write 2: cache hit -> NO DESCRIBE TABLE.
+	mock.ExpectExec("PUT file://batch_").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("COPY INTO").WillReturnResult(sqlmock.NewResult(0, 0))
+
+	// TruncateTable keeps the staging schema intact -> Write 3 still hits cache.
+	mock.ExpectExec(`TRUNCATE TABLE "PUBLIC"\."EVENTS_STAGING"`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("PUT file://batch_").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("COPY INTO").WillReturnResult(sqlmock.NewResult(0, 0))
+
+	// PrepareTable recreates the staging table -> invalidates cache -> Write 4 re-describes once.
+	mock.ExpectExec(`DROP TABLE IF EXISTS "PUBLIC"\."EVENTS_STAGING"`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(`CREATE TABLE IF NOT EXISTS "PUBLIC"\."EVENTS_STAGING"`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("DESCRIBE TABLE").WillReturnRows(sqlmock.NewRows([]string{"name"}).AddRow("ID").AddRow("DATA"))
+	mock.ExpectExec("PUT file://batch_").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("COPY INTO").WillReturnResult(sqlmock.NewResult(0, 0))
+
+	// DropTable invalidates cache -> Write 5 re-describes once.
+	mock.ExpectExec(`DROP TABLE IF EXISTS "PUBLIC"\."EVENTS_STAGING"`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("DESCRIBE TABLE").WillReturnRows(sqlmock.NewRows([]string{"name"}).AddRow("ID").AddRow("DATA"))
+	mock.ExpectExec("PUT file://batch_").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("COPY INTO").WillReturnResult(sqlmock.NewResult(0, 0))
+
+	// Exec invalidates cache -> Write 6 re-describes once.
+	mock.ExpectExec(`ALTER TABLE "PUBLIC"\."EVENTS_STAGING"`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("DESCRIBE TABLE").WillReturnRows(sqlmock.NewRows([]string{"name"}).AddRow("ID").AddRow("DATA"))
+	mock.ExpectExec("PUT file://batch_").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("COPY INTO").WillReturnResult(sqlmock.NewResult(0, 0))
+
+	// Non-staging writes always describe fresh and do not rely on the cache.
+	mock.ExpectQuery("DESCRIBE TABLE").WillReturnRows(sqlmock.NewRows([]string{"name"}).AddRow("ID").AddRow("DATA"))
+	mock.ExpectExec("PUT file://batch_").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("COPY INTO").WillReturnResult(sqlmock.NewResult(0, 0))
+
+	dest := &SnowflakeDestination{db: db}
+	require.NoError(t, dest.WriteParallel(t.Context(), makeRecords(1), stagingOpts))
+	require.NoError(t, dest.WriteParallel(t.Context(), makeRecords(2), stagingOpts))
+	require.NoError(t, dest.TruncateTable(t.Context(), "public.events_staging"))
+	require.NoError(t, dest.WriteParallel(t.Context(), makeRecords(3), stagingOpts))
+	require.NoError(t, dest.PrepareTable(t.Context(), destination.PrepareOptions{
+		Table:     "public.events_staging",
+		Schema:    writeSchema,
+		DropFirst: true,
+	}))
+	require.NoError(t, dest.WriteParallel(t.Context(), makeRecords(4), stagingOpts))
+	require.NoError(t, dest.DropTable(t.Context(), "public.events_staging"))
+	require.NoError(t, dest.WriteParallel(t.Context(), makeRecords(5), stagingOpts))
+	require.NoError(t, dest.Exec(t.Context(), `ALTER TABLE "PUBLIC"."EVENTS_STAGING" ADD COLUMN "EXTRA" VARCHAR`))
+	require.NoError(t, dest.WriteParallel(t.Context(), makeRecords(6), stagingOpts))
+
+	nonStagingOpts := stagingOpts
+	nonStagingOpts.StagingTable = false
+	require.NoError(t, dest.WriteParallel(t.Context(), makeRecords(7), nonStagingOpts))
+
+	require.NoError(t, mock.ExpectationsWereMet())
+}

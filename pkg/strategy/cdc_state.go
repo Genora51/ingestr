@@ -1303,6 +1303,9 @@ func (m *CDCStateManager) Persist(ctx context.Context, token source.CDCStateComm
 			capturedDestinations[sourceTable] = current
 		}
 		for _, sourceTable := range tables {
+			if _, alreadyChecked := capturedDestinations[sourceTable]; alreadyChecked {
+				continue
+			}
 			current, exists, err := m.currentDestinationIncarnation(ctx, sourceTable)
 			if err != nil {
 				return err
